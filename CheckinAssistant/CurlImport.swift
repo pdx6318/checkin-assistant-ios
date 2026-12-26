@@ -426,123 +426,6 @@ enum CurlParser {
         flush()
         return tokens
     }
-}
-
-/// 导入结果：可直接生成项目或追加为步骤
-struct CurlImportResult {
-    var project: CheckinProject
-    var step: ActionStep
-    var variables: [Variable]
-    var credentialVariable: String
-    var suggestedName: String
-    var displayURL: String
-}
-
-/// 把解析出的请求变成可运行的签到步骤：自动识别 Cookie / Token 并替换为变量
-enum CurlImporter {
-    static let expiredPattern = "登录已过期|登录过期|登录失效|请先登录|未登录|重新登录|token\\s*(已)?(失效|过期)|token\\s*expired|invalid\\s*token|session\\s*expired|会话已过期|授权过期|授权已过期|cookie\\s*(已)?(过期|失效)"
-    static let alreadyPattern = "已签到|已经签到|今日已签|重复签到|已完成|已经完成|已领取|已经领取|已经签过"
-    static let messagePaths = ["msg", "message", "errmsg", "errMsg", "info", "error", "tips", "showMessage", "tip"]
-
-    static func analyze(_ text: String, projectName: String? = nil) -> CurlImportResult? {
-        guard let req = CurlParser.parse(text) else { return nil }
-        return build(from: req, projectName: projectName)
-    }
-
-    static func build(from req: CapturedRequest, projectName: String? = nil) -> CurlImportResult? {
-        var variables: [Variable] = []
-        let method = req.method.uppercased()
-
-        // 1. 请求头中的 Cookie / Token / 签名
-        var headers: [KeyValue] = []
-        for h in req.headers {
-            let name = h.key.trimmingCharacters(in: .whitespaces)
-            var value = h.value.trimmingCharacters(in: .whitespaces)
-            guard !name.isEmpty else { continue }
-            if isTokenName(name), !value.isEmpty, !value.contains("{{") {
-                let vname = uniqueName(base: sanitize(name), existing: variables)
-                variables.append(Variable(key: vname, value: value, note: "请求头 \(name)"))
-                value = "{{\(vname)}}"
-            }
-            headers.append(KeyValue(key: name, value: value))
-        }
-
-        // 2. 网址参数
-        var urlString = req.url
-        if let qIdx = urlString.firstIndex(of: "?") {
-            let base = String(urlString[..<qIdx])
-            var query = String(urlString[urlString.index(after: qIdx)...])
-            var fragment = ""
-            if let fIdx = query.firstIndex(of: "#") {
-                fragment = String(query[fIdx...])
-                query = String(query[..<fIdx])
-            }
-            let rebuilt = query.split(separator: "&", omittingEmptySubsequences: false).map { part -> String in
-                let s = String(part)
-                guard let eq = s.firstIndex(of: "=") else { return s }
-                let k = String(s[..<eq])
-                let v = String(s[s.index(after: eq)...])
-                let decodedKey = k.removingPercentEncoding ?? k
-                guard isTokenName(decodedKey), !v.isEmpty, !v.contains("{{") else { return s }
-                let rawValue = v.removingPercentEncoding ?? v
-                let vname = uniqueName(base: sanitize(decodedKey), existing: variables)
-                variables.append(Variable(key: vname, value: rawValue, note: "网址参数 \(decodedKey)"))
-                return "\(k)={{urlencode:\(vname)}}"
-            }.joined(separator: "&")
-            urlString = base + "?" + rebuilt + fragment
-        }
-
-        // 3. 请求体
-        var body = req.body
-        let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ct = headers.first(where: { $0.key.lowercased() == "content-type" })?.value.lowercased() ?? ""
-        if !trimmedBody.isEmpty {
-            if ct.contains("json") || trimmedBody.hasPrefix("{") || trimmedBody.hasPrefix("[") {
-                if let data = trimmedBody.data(using: .utf8),
-                   let obj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]),
-                   let rewritten = rewriteJSON(obj, variables: &variables),
-                   let out = try? JSONSerialization.data(withJSONObject: rewritten, options: [.withoutEscapingSlashes]),
-                   let text = String(data: out, encoding: .utf8) {
-                    body = text
-                }
-            } else if ct.contains("x-www-form-urlencoded") || (trimmedBody.contains("=") && !trimmedBody.hasPrefix("<")) {
-                body = rewriteForm(body, variables: &variables)
-            }
-        }
-
-        // 4. 凭证变量
-        let credVar = pickCredential(from: variables)
-
-        // 5. 生成步骤
-        var step = ActionStep(kind: .http, name: "每日签到", method: method, url: urlString, headers: headers, body: body)
-        var rules = StepRules()
-        rules.messagePaths = messagePaths
-        rules.expired = [Condition(path: "$raw", op: .regex, value: expiredPattern)]
-        rules.alreadyDone = [Condition(path: "$raw", op: .regex, value: alreadyPattern)]
-        step.rules = rules
-
-        // 6. 生成项目
-        let title = suggestedTitle(for: urlString)
-        var project = CheckinProject()
-        let trimmedName = projectName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        project.name = trimmedName.isEmpty ? title : trimmedName
-        project.emoji = "🎯"
-        let display = displayURL(urlString)
-        project.notes = "抓包导入：\(method) \(display)"
-        project.variables = variables
-        project.steps = [step]
-        project.allowInsecureTLS = req.insecure
-        project.schedule = Schedule(enabled: true, hour: 8, minute: 0)
-        project.credential = CredentialState(variableName: credVar.isEmpty ? "cookie" : credVar,
-                                             required: !credVar.isEmpty,
-                                             capturedAt: credVar.isEmpty ? nil : Date())
-        if let v = variables.first(where: { $0.key == credVar }), !v.value.isEmpty {
-            project.credential.expiresAt = JWT.expiration(from: v.value)
-        }
-
-        return CurlImportResult(project: project, step: step, variables: variables,
-                                credentialVariable: credVar, suggestedName: title, displayURL: display)
-    }
 
     // MARK: - 通用文本挖掘（整段抓包记录、圈X详情复制的文字等）
 
@@ -779,6 +662,123 @@ enum CurlImporter {
         }
         guard let e = end, e > start else { return nil }
         return String(chars[start...e])
+    }
+}
+
+/// 导入结果：可直接生成项目或追加为步骤
+struct CurlImportResult {
+    var project: CheckinProject
+    var step: ActionStep
+    var variables: [Variable]
+    var credentialVariable: String
+    var suggestedName: String
+    var displayURL: String
+}
+
+/// 把解析出的请求变成可运行的签到步骤：自动识别 Cookie / Token 并替换为变量
+enum CurlImporter {
+    static let expiredPattern = "登录已过期|登录过期|登录失效|请先登录|未登录|重新登录|token\\s*(已)?(失效|过期)|token\\s*expired|invalid\\s*token|session\\s*expired|会话已过期|授权过期|授权已过期|cookie\\s*(已)?(过期|失效)"
+    static let alreadyPattern = "已签到|已经签到|今日已签|重复签到|已完成|已经完成|已领取|已经领取|已经签过"
+    static let messagePaths = ["msg", "message", "errmsg", "errMsg", "info", "error", "tips", "showMessage", "tip"]
+
+    static func analyze(_ text: String, projectName: String? = nil) -> CurlImportResult? {
+        guard let req = CurlParser.parse(text) else { return nil }
+        return build(from: req, projectName: projectName)
+    }
+
+    static func build(from req: CapturedRequest, projectName: String? = nil) -> CurlImportResult? {
+        var variables: [Variable] = []
+        let method = req.method.uppercased()
+
+        // 1. 请求头中的 Cookie / Token / 签名
+        var headers: [KeyValue] = []
+        for h in req.headers {
+            let name = h.key.trimmingCharacters(in: .whitespaces)
+            var value = h.value.trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty else { continue }
+            if isTokenName(name), !value.isEmpty, !value.contains("{{") {
+                let vname = uniqueName(base: sanitize(name), existing: variables)
+                variables.append(Variable(key: vname, value: value, note: "请求头 \(name)"))
+                value = "{{\(vname)}}"
+            }
+            headers.append(KeyValue(key: name, value: value))
+        }
+
+        // 2. 网址参数
+        var urlString = req.url
+        if let qIdx = urlString.firstIndex(of: "?") {
+            let base = String(urlString[..<qIdx])
+            var query = String(urlString[urlString.index(after: qIdx)...])
+            var fragment = ""
+            if let fIdx = query.firstIndex(of: "#") {
+                fragment = String(query[fIdx...])
+                query = String(query[..<fIdx])
+            }
+            let rebuilt = query.split(separator: "&", omittingEmptySubsequences: false).map { part -> String in
+                let s = String(part)
+                guard let eq = s.firstIndex(of: "=") else { return s }
+                let k = String(s[..<eq])
+                let v = String(s[s.index(after: eq)...])
+                let decodedKey = k.removingPercentEncoding ?? k
+                guard isTokenName(decodedKey), !v.isEmpty, !v.contains("{{") else { return s }
+                let rawValue = v.removingPercentEncoding ?? v
+                let vname = uniqueName(base: sanitize(decodedKey), existing: variables)
+                variables.append(Variable(key: vname, value: rawValue, note: "网址参数 \(decodedKey)"))
+                return "\(k)={{urlencode:\(vname)}}"
+            }.joined(separator: "&")
+            urlString = base + "?" + rebuilt + fragment
+        }
+
+        // 3. 请求体
+        var body = req.body
+        let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ct = headers.first(where: { $0.key.lowercased() == "content-type" })?.value.lowercased() ?? ""
+        if !trimmedBody.isEmpty {
+            if ct.contains("json") || trimmedBody.hasPrefix("{") || trimmedBody.hasPrefix("[") {
+                if let data = trimmedBody.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]),
+                   let rewritten = rewriteJSON(obj, variables: &variables),
+                   let out = try? JSONSerialization.data(withJSONObject: rewritten, options: [.withoutEscapingSlashes]),
+                   let text = String(data: out, encoding: .utf8) {
+                    body = text
+                }
+            } else if ct.contains("x-www-form-urlencoded") || (trimmedBody.contains("=") && !trimmedBody.hasPrefix("<")) {
+                body = rewriteForm(body, variables: &variables)
+            }
+        }
+
+        // 4. 凭证变量
+        let credVar = pickCredential(from: variables)
+
+        // 5. 生成步骤
+        var step = ActionStep(kind: .http, name: "每日签到", method: method, url: urlString, headers: headers, body: body)
+        var rules = StepRules()
+        rules.messagePaths = messagePaths
+        rules.expired = [Condition(path: "$raw", op: .regex, value: expiredPattern)]
+        rules.alreadyDone = [Condition(path: "$raw", op: .regex, value: alreadyPattern)]
+        step.rules = rules
+
+        // 6. 生成项目
+        let title = suggestedTitle(for: urlString)
+        var project = CheckinProject()
+        let trimmedName = projectName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        project.name = trimmedName.isEmpty ? title : trimmedName
+        project.emoji = "🎯"
+        let display = displayURL(urlString)
+        project.notes = "抓包导入：\(method) \(display)"
+        project.variables = variables
+        project.steps = [step]
+        project.allowInsecureTLS = req.insecure
+        project.schedule = Schedule(enabled: true, hour: 8, minute: 0)
+        project.credential = CredentialState(variableName: credVar.isEmpty ? "cookie" : credVar,
+                                             required: !credVar.isEmpty,
+                                             capturedAt: credVar.isEmpty ? nil : Date())
+        if let v = variables.first(where: { $0.key == credVar }), !v.value.isEmpty {
+            project.credential.expiresAt = JWT.expiration(from: v.value)
+        }
+
+        return CurlImportResult(project: project, step: step, variables: variables,
+                                credentialVariable: credVar, suggestedName: title, displayURL: display)
     }
 
     // MARK: - 变量识别
