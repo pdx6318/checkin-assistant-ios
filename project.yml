@@ -1,0 +1,64 @@
+name: CheckinAssistant
+options:
+  bundleIdPrefix: com.pdx6318
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  developmentLanguage: zh-Hans
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  CheckinAssistant:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: CheckinAssistant
+        excludes:
+          - "Info.plist"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.pdx6318.checkinassistant
+        PRODUCT_NAME: CheckinAssistant
+        INFOPLIST_FILE: CheckinAssistant/Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        SWIFT_STRICT_CONCURRENCY: minimal
+        ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+        SUPPORTS_MACCATALYST: "NO"
+  CheckinAssistantTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: CheckinAssistantTests
+    dependencies:
+      - target: CheckinAssistant
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.pdx6318.checkinassistant.tests
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/CheckinAssistant.app/CheckinAssistant"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        CODE_SIGN_STYLE: Automatic
+schemes:
+  CheckinAssistant:
+    build:
+      targets:
+        CheckinAssistant: all
+        CheckinAssistantTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - CheckinAssistantTests
+    archive:
+      config: Release

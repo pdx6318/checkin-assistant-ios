@@ -1,0 +1,386 @@
+import SwiftUI
+
+struct HomeView: View {
+    @EnvironmentObject private var store: AppStore
+    @State private var path: [UUID] = []
+    @State private var showTemplates = false
+    @State private var showSettings = false
+    @State private var pendingDelete: CheckinProject? = nil
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            ZStack {
+                Theme.page.ignoresSafeArea()
+                ScrollView {
+                    VStack(spacing: 14) {
+                        SummaryCard(stats: store.todayStats(), dateText: DisplayFormat.today(Date()) + " · " + relativeNow())
+                        if store.projects.isEmpty {
+                            EmptyStateCard(onTemplates: { showTemplates = true }, onBlank: createBlank)
+                        } else {
+                            ForEach(store.projects) { project in
+                                ProjectCard(project: project, isRunning: store.runningIDs.contains(project.id))
+                                    .onTapGesture { path.append(project.id) }
+                                    .contextMenu {
+                                        Button {
+                                            Task { await store.run(projectID: project.id) }
+                                        } label: {
+                                            Label("立即运行", systemImage: "play.fill")
+                                        }
+                                        Button {
+                                            store.duplicate(project)
+                                        } label: {
+                                            Label("复制项目", systemImage: "doc.on.doc")
+                                        }
+                                        Button(role: .destructive) {
+                                            pendingDelete = project
+                                        } label: {
+                                            Label("删除", systemImage: "trash")
+                                        }
+                                    }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                    .padding(.bottom, 30)
+                }
+                .refreshable {
+                    await store.handleForeground()
+                }
+            }
+            .navigationTitle("签到小助手")
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    if !store.projects.isEmpty {
+                        Button {
+                            Task { await store.runAll() }
+                        } label: {
+                            Label("全部运行", systemImage: "play.circle")
+                        }
+                        .disabled(!store.runningIDs.isEmpty)
+                    }
+                }
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Button { showSettings = true } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    Menu {
+                        Button { showTemplates = true } label: {
+                            Label("从模板添加", systemImage: "square.grid.2x2")
+                        }
+                        Button { createBlank() } label: {
+                            Label("新建空白项目", systemImage: "plus.square")
+                        }
+                        Button { showSettings = true } label: {
+                            Label("导入 / 导出 / 设置", systemImage: "ellipsis.circle")
+                        }
+                    } label: {
+                        Image(systemName: "plus.circle.fill").font(.system(size: 21))
+                    }
+                }
+            }
+            .navigationDestination(for: UUID.self) { id in
+                ProjectDetailView(projectID: id)
+            }
+            .sheet(isPresented: $showTemplates) {
+                TemplatePickerView { project in
+                    store.add(project)
+                    showTemplates = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        path.append(project.id)
+                    }
+                }
+            }
+            .sheet(isPresented: $showSettings) {
+                SettingsView().environmentObject(store)
+            }
+            .alert("删除项目？", isPresented: Binding(
+                get: { pendingDelete != nil },
+                set: { if !$0 { pendingDelete = nil } }
+            )) {
+                Button("删除", role: .destructive) {
+                    if let p = pendingDelete {
+                        store.delete(ids: [p.id])
+                    }
+                    pendingDelete = nil
+                }
+                Button("取消", role: .cancel) {
+                    pendingDelete = nil
+                }
+            } message: {
+                Text("将同时删除「\(pendingDelete?.name ?? "")」的运行记录和定时提醒，无法恢复。")
+            }
+            .onAppear {
+                store.handleLaunch()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .checkinOpenProject)) { note in
+                guard let str = note.object as? String, let id = UUID(uuidString: str), store.project(id: id) != nil else { return }
+                if path.last != id {
+                    path.append(id)
+                }
+            }
+        }
+    }
+
+    private func createBlank() {
+        let project = ProjectTemplates.blank.make()
+        store.add(project)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            path.append(project.id)
+        }
+    }
+
+    private func relativeNow() -> String {
+        let hour = Calendar.current.component(.hour, from: Date())
+        if hour < 5 { return "夜深了" }
+        if hour < 9 { return "早上好" }
+        if hour < 12 { return "上午好" }
+        if hour < 14 { return "中午好" }
+        if hour < 18 { return "下午好" }
+        return "晚上好"
+    }
+}
+
+// MARK: - 顶部概览卡片
+
+struct SummaryCard: View {
+    let stats: TodayStats
+    let dateText: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(dateText)
+                        .font(.subheadline)
+                        .foregroundStyle(Color.white.opacity(0.85))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Text(stats.headline)
+                        .font(.title3.bold())
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.85)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                ZStack {
+                    Circle()
+                        .stroke(Color.white.opacity(0.22), lineWidth: 6)
+                    Circle()
+                        .trim(from: 0, to: CGFloat(stats.progress > 0 ? stats.progress : 0.0001))
+                        .stroke(Color.white, style: StrokeStyle(lineWidth: 6, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                    Text(stats.progressText)
+                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                }
+                .frame(width: 58, height: 58)
+            }
+            HStack(spacing: 6) {
+                statChip("成功", stats.success, "checkmark.circle.fill")
+                statChip("已完成", stats.already, "checkmark.seal.fill")
+                statChip("失败", stats.failed + stats.partial, "xmark.circle.fill")
+                if stats.pending > 0 {
+                    statChip("待运行", stats.pending, "clock.fill")
+                }
+                Spacer(minLength: 0)
+            }
+            if stats.issues > 0 {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.caption)
+                    Text("有 \(stats.issues) 个项目的凭证已过期或未配置，点开项目重新获取")
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.white.opacity(0.16))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+        .padding(18)
+        .background(Theme.gradient)
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .shadow(color: Theme.accent.opacity(0.22), radius: 14, x: 0, y: 7)
+    }
+
+    private func statChip(_ title: String, _ count: Int, _ symbol: String) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: symbol).font(.system(size: 10, weight: .semibold))
+            Text("\(title) \(count)").font(.system(size: 11, weight: .semibold))
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 5)
+        .background(Color.white.opacity(0.16))
+        .clipShape(Capsule())
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
+    }
+}
+
+// MARK: - 项目卡片
+
+struct ProjectCard: View {
+    @EnvironmentObject private var store: AppStore
+    let project: CheckinProject
+    let isRunning: Bool
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(project.emoji.isEmpty ? "📅" : project.emoji)
+                .font(.system(size: 26))
+                .frame(width: 46, height: 46)
+                .background(Theme.fill)
+                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text(project.name)
+                        .font(.headline)
+                        .lineLimit(1)
+                    statusPill
+                    if !project.enabled {
+                        Text("已停用")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                HStack(spacing: 8) {
+                    Label(scheduleText, systemImage: "clock")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if let last = project.lastRun {
+                        Text("· \(DisplayFormat.relative(last.date))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if project.engine == .script {
+                        Text("JS")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundStyle(Theme.accent)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Theme.accent.opacity(0.12))
+                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+                }
+                if let warn = credentialWarningText(of: project) {
+                    Label(warn, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(Theme.warning)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if let last = project.lastRun {
+                    Text(last.headline.isEmpty ? last.status.title : last.headline)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text(project.notes.isEmpty ? project.engine.subtitle : project.notes)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+
+            Spacer(minLength: 2)
+
+            Button {
+                Task { await store.run(projectID: project.id) }
+            } label: {
+                ZStack {
+                    if isRunning {
+                        ProgressView().tint(Theme.accent)
+                    } else {
+                        Image(systemName: "play.circle.fill")
+                            .font(.system(size: 30))
+                            .foregroundStyle(Theme.accent)
+                    }
+                }
+                .frame(width: 38, height: 38)
+            }
+            .buttonStyle(.plain)
+            .disabled(isRunning)
+            .accessibilityLabel("运行 \(project.name)")
+        }
+        .cardStyle()
+    }
+
+    private var scheduleText: String {
+        if project.schedule.enabled {
+            return String(format: "每天 %02d:%02d", project.schedule.hour, project.schedule.minute)
+        }
+        return "未设定时"
+    }
+
+    @ViewBuilder private var statusPill: some View {
+        let info = statusInfo
+        Text(info.0)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(info.1)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(info.1.opacity(0.12))
+            .clipShape(Capsule())
+            .lineLimit(1)
+    }
+
+    private var statusInfo: (String, Color) {
+        if isRunning { return ("运行中", Theme.accent) }
+        switch credentialStatus(of: project) {
+        case .expired:
+            return ("凭证过期", Theme.danger)
+        case .missing:
+            return ("待配置", Theme.warning)
+        default:
+            break
+        }
+        guard let last = project.lastRun else { return ("未运行", .secondary) }
+        return (last.status.title, last.status.color)
+    }
+}
+
+// MARK: - 空状态
+
+struct EmptyStateCard: View {
+    let onTemplates: () -> Void
+    let onBlank: () -> Void
+
+    var body: some View {
+        VStack(spacing: 14) {
+            ZStack {
+                Circle().fill(Theme.accent.opacity(0.12)).frame(width: 88, height: 88)
+                Image(systemName: "checklist")
+                    .font(.system(size: 36, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+            }
+            Text("还没有签到项目")
+                .font(.title3.bold())
+            Text("从模板一键创建石油 / 机场 / 51返赞 / 通用网页 Cookie 签到，所有步骤都能改；也可以直接粘贴圈X脚本运行。")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Button(action: onTemplates) {
+                Label("从模板添加", systemImage: "plus")
+                    .font(.headline)
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 12)
+                    .background(Theme.accent)
+                    .foregroundStyle(.white)
+                    .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            Button("新建空白项目", action: onBlank)
+                .font(.subheadline)
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity)
+        .cardStyle()
+    }
+}
