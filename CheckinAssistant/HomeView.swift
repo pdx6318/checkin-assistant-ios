@@ -4,7 +4,9 @@ struct HomeView: View {
     @EnvironmentObject private var store: AppStore
     @State private var path: [UUID] = []
     @State private var showTemplates = false
+    @State private var showImport = false
     @State private var showSettings = false
+    @State private var autoRunID: UUID? = nil
     @State private var pendingDelete: CheckinProject? = nil
 
     var body: some View {
@@ -15,7 +17,7 @@ struct HomeView: View {
                     VStack(spacing: 14) {
                         SummaryCard(stats: store.todayStats(), dateText: DisplayFormat.today(Date()) + " · " + relativeNow())
                         if store.projects.isEmpty {
-                            EmptyStateCard(onTemplates: { showTemplates = true }, onBlank: createBlank)
+                            EmptyStateCard(onImport: { showImport = true }, onTemplates: { showTemplates = true }, onBlank: createBlank)
                         } else {
                             ForEach(store.projects) { project in
                                 ProjectCard(project: project, isRunning: store.runningIDs.contains(project.id))
@@ -66,6 +68,9 @@ struct HomeView: View {
                         Image(systemName: "gearshape")
                     }
                     Menu {
+                        Button { showImport = true } label: {
+                            Label("粘贴 cURL 一键导入（推荐）", systemImage: "wand.and.stars")
+                        }
                         Button { showTemplates = true } label: {
                             Label("从模板添加", systemImage: "square.grid.2x2")
                         }
@@ -81,16 +86,26 @@ struct HomeView: View {
                 }
             }
             .navigationDestination(for: UUID.self) { id in
-                ProjectDetailView(projectID: id)
+                ProjectDetailView(projectID: id, autoRunOnAppear: autoRunID == id)
             }
             .sheet(isPresented: $showTemplates) {
-                TemplatePickerView { project in
+                TemplatePickerView(onSelect: { project in
                     store.add(project)
                     showTemplates = false
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                         path.append(project.id)
                     }
-                }
+                }, onOpenImport: {
+                    showTemplates = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        showImport = true
+                    }
+                })
+            }
+            .sheet(isPresented: $showImport) {
+                ImportCurlView(onImportProject: { project, shouldRun in
+                    handleImportedProject(project, shouldRun: shouldRun)
+                })
             }
             .sheet(isPresented: $showSettings) {
                 SettingsView().environmentObject(store)
@@ -128,6 +143,19 @@ struct HomeView: View {
         store.add(project)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
             path.append(project.id)
+        }
+    }
+
+    private func handleImportedProject(_ project: CheckinProject, shouldRun: Bool) {
+        var p = project
+        if p.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            p.name = "抓包导入项目"
+        }
+        store.add(p)
+        store.saveNow()
+        autoRunID = shouldRun ? p.id : nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            path.append(p.id)
         }
     }
 
@@ -349,6 +377,7 @@ struct ProjectCard: View {
 // MARK: - 空状态
 
 struct EmptyStateCard: View {
+    let onImport: () -> Void
     let onTemplates: () -> Void
     let onBlank: () -> Void
 
@@ -362,12 +391,12 @@ struct EmptyStateCard: View {
             }
             Text("还没有签到项目")
                 .font(.title3.bold())
-            Text("从模板一键创建石油 / 机场 / 51返赞 / 通用网页 Cookie 签到，所有步骤都能改；也可以直接粘贴圈X脚本运行。")
+            Text("微信小程序里点签到抓不到网址？用圈X 复制那条请求的 cURL，粘贴到这里，自动识别网址、请求头和 Token。也可以从模板创建，或直接粘贴圈X脚本。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            Button(action: onTemplates) {
-                Label("从模板添加", systemImage: "plus")
+            Button(action: onImport) {
+                Label("粘贴 cURL 一键导入", systemImage: "wand.and.stars")
                     .font(.headline)
                     .padding(.horizontal, 22)
                     .padding(.vertical, 12)
@@ -376,8 +405,14 @@ struct EmptyStateCard: View {
                     .clipShape(Capsule())
             }
             .buttonStyle(.plain)
-            Button("新建空白项目", action: onBlank)
-                .font(.subheadline)
+            HStack(spacing: 18) {
+                Button("从模板添加", action: onTemplates)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Theme.accent)
+                Button("新建空白项目", action: onBlank)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(22)
         .frame(maxWidth: .infinity)

@@ -3,14 +3,22 @@ import SwiftUI
 struct ProjectDetailView: View {
     @EnvironmentObject private var store: AppStore
     let projectID: UUID
+    let autoRunOnAppear: Bool
 
     @State private var showWebCapture = false
     @State private var showWebConfig = false
     @State private var showEmojiPicker = false
     @State private var showAddStep = false
+    @State private var showImportStep = false
     @State private var showShare = false
+    @State private var didAutoRun = false
     @State private var editingStep: StepEditTarget? = nil
     @State private var selectedSummary: RunSummary? = nil
+
+    init(projectID: UUID, autoRunOnAppear: Bool = false) {
+        self.projectID = projectID
+        self.autoRunOnAppear = autoRunOnAppear
+    }
 
     private var project: CheckinProject? { store.project(id: projectID) }
 
@@ -120,11 +128,31 @@ struct ProjectDetailView: View {
             ShareSheetView(text: ProjectTransfer.exportJSON([p]))
         }
         .confirmationDialog("添加步骤", isPresented: $showAddStep, titleVisibility: .visible) {
+            Button("粘贴 cURL 导入（抓包得到的请求）") { showImportStep = true }
             Button("HTTP 请求") { addStep(kind: .http) }
             Button("循环任务（遍历上一个响应的数组）") { addStep(kind: .forEach) }
             Button("取消", role: .cancel) {}
         } message: {
             Text("选择要添加的步骤类型")
+        }
+        .sheet(isPresented: $showImportStep) {
+            ImportCurlView(onImportStep: { step, variables, shouldRun in
+                applyImportedStep(step, variables: variables)
+                if shouldRun {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+                        runNow()
+                    }
+                }
+            })
+        }
+        .onAppear {
+            guard autoRunOnAppear, !didAutoRun else { return }
+            didAutoRun = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) {
+                if let p = store.project(id: projectID), p.lastRun == nil, !store.runningIDs.contains(projectID) {
+                    runNow()
+                }
+            }
         }
     }
 
@@ -434,7 +462,7 @@ struct ProjectDetailView: View {
         SectionCard(title: "执行步骤（\(p.steps.count)）", icon: "list.number") {
             VStack(spacing: 10) {
                 if p.steps.isEmpty {
-                    Text("还没有步骤，点下面按钮添加「HTTP 请求」或「循环任务」。")
+                    Text("还没有步骤。最省事的方式：点下面「粘贴 cURL 添加步骤」，把圈X / Stream 里复制的签到请求粘进来，自动生成步骤和变量。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -501,6 +529,19 @@ struct ProjectDetailView: View {
                 .foregroundStyle(Theme.accent)
                 .background(Theme.accent.opacity(0.10))
                 .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                Button {
+                    showImportStep = true
+                } label: {
+                    Label("粘贴 cURL 添加步骤（抓包）", systemImage: "wand.and.stars")
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Theme.accent)
+                .background(Theme.accent.opacity(0.06))
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
             }
         }
     }
@@ -540,6 +581,33 @@ struct ProjectDetailView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
             editingStep = StepEditTarget(step: step, isChild: false)
         }
+    }
+
+    private func applyImportedStep(_ step: ActionStep, variables: [Variable]) {
+        guard var p = store.project(id: projectID) else { return }
+        p.engine = .pipeline
+        for v in variables {
+            if let idx = p.variables.firstIndex(where: { $0.key == v.key }) {
+                p.variables[idx].value = v.value
+                if p.variables[idx].note.isEmpty { p.variables[idx].note = v.note }
+            } else {
+                p.variables.append(v)
+            }
+        }
+        p.steps.append(step)
+        if let cred = variables.first(where: { $0.key == "cookie" })
+            ?? variables.first(where: { $0.key == "authorization" })
+            ?? variables.first {
+            p.credential.variableName = cred.key
+            p.credential.required = true
+            p.credential.capturedAt = Date()
+            p.credential.expiredFlag = false
+            p.credential.lastReason = ""
+            p.credential.expiresAt = JWT.expiration(from: cred.value)
+        }
+        store.update(p)
+        store.saveNow()
+        store.showToast(variables.isEmpty ? "已添加步骤" : "已添加步骤，并保存 \(variables.count) 个变量")
     }
 
     private func applyStep(_ updated: ActionStep, target: StepEditTarget) {

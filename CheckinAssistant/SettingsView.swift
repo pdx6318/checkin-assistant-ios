@@ -72,8 +72,8 @@ struct SettingsView: View {
                 }
 
                 Section("关于") {
-                    LabeledContent("版本", value: "1.0.0")
-                    Text("签到小助手：可视化步骤 + 圈X JS 脚本双引擎；支持网页自动取 Cookie、登录接口自动捕获 Cookie、JWT 到期识别、凭证过期提醒、每日定时。全部数据只保存在本机。")
+                    LabeledContent("版本", value: "1.1.0")
+                    Text("签到小助手：粘贴 cURL 一键导入（抓包）+ 可视化步骤 + 圈X JS 脚本双引擎；支持网页自动取 Cookie、登录接口自动捕获 Cookie、JWT 到期识别、凭证过期提醒、每日定时。全部数据只保存在本机。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

@@ -252,4 +252,111 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(tolerant?.first?.steps.first?.method, "POST")
         XCTAssertEqual(tolerant?.first?.steps.first?.rules.messagePaths, ["message", "msg"])
     }
+
+    // MARK: - cURL / 抓包一键导入
+
+    func testCurlParserParsesTypicalCapture() {
+        let curl = """
+        curl 'https://api.example.com/api/checkin?token=abc123&from=mp' \\
+          -H 'Host: api.example.com' \\
+          -H 'content-type: application/json' \\
+          -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.sig' \\
+          --data-raw '{"taskId":7,"accessToken":"body-token","note":"hi"}' \\
+          --compressed
+        """
+        let req = CurlParser.parse(curl)
+        XCTAssertNotNil(req)
+        XCTAssertEqual(req?.method, "POST")
+        XCTAssertEqual(req?.url, "https://api.example.com/api/checkin?token=abc123&from=mp")
+        XCTAssertEqual(req?.headers.first(where: { $0.key.lowercased() == "content-type" })?.value, "application/json")
+        XCTAssertNil(req?.headers.first(where: { $0.key.lowercased() == "host" }))
+        XCTAssertNil(req?.headers.first(where: { $0.key.lowercased() == "accept-encoding" }))
+        XCTAssertTrue(req?.body.contains("\"taskId\":7") ?? false)
+
+        // 导入后：URL 里的 token、Authorization 头、请求体里的 accessToken 都会被抽成变量
+        let result = CurlImporter.analyze(curl)
+        XCTAssertNotNil(result)
+        let keys = result?.variables.map { $0.key } ?? []
+        XCTAssertTrue(keys.contains("token"))
+        XCTAssertTrue(keys.contains("authorization"))
+        XCTAssertTrue(keys.contains("accesstoken"))
+        XCTAssertEqual(result?.credentialVariable, "authorization")
+        let step = result?.step
+        XCTAssertTrue(step?.url.contains("token={{urlencode:token}}") ?? false)
+        XCTAssertEqual(step?.headers.first(where: { $0.key == "Authorization" })?.value, "{{authorization}}")
+        XCTAssertTrue(step?.body.contains("\"accessToken\":\"{{json:accesstoken}}\"") ?? false)
+        XCTAssertEqual(result?.project.name, "example.com 签到")
+        XCTAssertEqual(result?.project.allowInsecureTLS, false)
+        XCTAssertEqual(result?.project.credential.variableName, "authorization")
+        XCTAssertEqual(result?.project.credential.required, true)
+        XCTAssertNotNil(result?.project.credential.expiresAt)
+
+        // 默认规则：能识别已完成 / 凭证过期 / 正常成功
+        let rules = step?.rules ?? StepRules()
+        let already = RuleContext(json: nil, rawBody: "{\"msg\":\"您已经签到过了\"}", headers: [:], statusCode: 200)
+        XCTAssertEqual(RuleEngine.classify(rules: rules, in: already, networkError: nil), .alreadyDone)
+        let expired = RuleContext(json: nil, rawBody: "{\"msg\":\"token已过期\"}", headers: [:], statusCode: 200)
+        XCTAssertEqual(RuleEngine.classify(rules: rules, in: expired, networkError: nil), .expired)
+        let ok = RuleContext(json: nil, rawBody: "{\"msg\":\"签到成功\"}", headers: [:], statusCode: 200)
+        XCTAssertEqual(RuleEngine.classify(rules: rules, in: ok, networkError: nil), .success)
+
+        // 渲染后的请求应还原真实值
+        let vars = Dictionary(uniqueKeysWithValues: (result?.variables ?? []).map { ($0.key, $0.value) })
+        let renderedURL = TemplateEngine.render(step?.url ?? "", vars: vars)
+        XCTAssertEqual(renderedURL, "https://api.example.com/api/checkin?token=abc123&from=mp")
+    }
+
+    func testRawHTTPAndFormImport() {
+        let raw = """
+        POST /user/checkin HTTP/1.1
+        Host: app.example.cn
+        Content-Type: application/x-www-form-urlencoded
+        cookie: uid=1001; sid=abcdef
+        Content-Length: 42
+
+        uid=1001&sign=zzz999&action=checkin
+        """
+        let req = CurlParser.parse(raw)
+        XCTAssertEqual(req?.method, "POST")
+        XCTAssertEqual(req?.url, "https://app.example.cn/user/checkin")
+        let result = CurlImporter.analyze(raw)
+        let keys = result?.variables.map { $0.key } ?? []
+        XCTAssertTrue(keys.contains("cookie"))
+        XCTAssertTrue(keys.contains("sign"))
+        XCTAssertEqual(result?.credentialVariable, "cookie")
+        XCTAssertEqual(result?.step.body, "uid=1001&sign={{urlencode:sign}}&action=checkin")
+        XCTAssertEqual(result?.step.headers.first(where: { $0.key.lowercased() == "cookie" })?.value, "{{cookie}}")
+        XCTAssertNil(result?.step.headers.first(where: { $0.key.lowercased() == "content-length" }))
+
+        // 只粘贴一条网址
+        let bare = CurlParser.parse("https://m.example.com/task/sign?token=qqq")
+        XCTAssertEqual(bare?.method, "GET")
+        XCTAssertEqual(bare?.url, "https://m.example.com/task/sign?token=qqq")
+        XCTAssertEqual(CurlImporter.analyze("https://m.example.com/task/sign?token=qqq")?.credentialVariable, "token")
+
+        // 无法识别的内容
+        XCTAssertNil(CurlParser.parse("你好，这是一段普通文字"))
+    }
+
+    func testCurlShellDetails() {
+        let curl = "curl -sSL -X GET --url 'https://x.test/api/list' -b 'a=1; b=2' -H $'x-sign: ab\\x2fcd' -H 'accept: */*'"
+        let req = CurlParser.parse(curl)
+        XCTAssertEqual(req?.method, "GET")
+        XCTAssertEqual(req?.url, "https://x.test/api/list")
+        XCTAssertEqual(req?.headers.first(where: { $0.key == "Cookie" })?.value, "a=1; b=2")
+        XCTAssertEqual(req?.headers.first(where: { $0.key.lowercased() == "x-sign" })?.value, "ab/cd")
+        let result = CurlImporter.analyze(curl)
+        XCTAssertEqual(result?.credentialVariable, "cookie")
+        XCTAssertTrue(result?.variables.contains(where: { $0.key == "x_sign" }) ?? false)
+
+        // 变量名清洗
+        XCTAssertEqual(CurlImporter.sanitize("X-Access-Token"), "x_access_token")
+        XCTAssertEqual(CurlImporter.sanitize("date"), "x_date")
+        XCTAssertEqual(CurlImporter.sanitize("123abc"), "v_123abc")
+        // 普通字段不应被误判为凭证
+        XCTAssertFalse(CurlImporter.isTokenName("designId"))
+        XCTAssertFalse(CurlImporter.isTokenName("uid"))
+        XCTAssertTrue(CurlImporter.isTokenName("accessToken"))
+        XCTAssertTrue(CurlImporter.isTokenName("X-Session-Id"))
+    }
 }

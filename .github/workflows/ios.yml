@@ -78,15 +78,15 @@ jobs:
           plutil -p "$APP/Info.plist" | grep -E "CFBundleShortVersionString|CFBundleVersion|CFBundleIdentifier|CFBundleDisplayName|UIBackgroundModes" || true
           mkdir -p Payload
           cp -R "$APP" Payload/
-          IPA_NAME="签到小助手-1.0.0-unsigned.ipa"
+          IPA_NAME="签到小助手-1.1.0-unsigned.ipa"
           zip -qry "$IPA_NAME" Payload
           ls -lh "$IPA_NAME"
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: checkin-assistant-1.0.0-unsigned-ipa
-          path: 签到小助手-1.0.0-unsigned.ipa
+          name: checkin-assistant-1.1.0-unsigned-ipa
+          path: 签到小助手-1.1.0-unsigned.ipa
           if-no-files-found: error
 
       - name: Upload build logs
