@@ -38,7 +38,8 @@ final class CoreLogicTests: XCTestCase {
     // MARK: - 模板
 
     func testTemplateRender() {
-        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        // 取 UTC 正午，保证各时区下日期都是 2023-11-15
+        let now = Date(timeIntervalSince1970: 1_700_049_600)
         let vars = ["token": "abc", "email": "a b@c.com", "msg": "带\"引号\"\n换行", "empty": ""]
         XCTAssertEqual(TemplateEngine.render("Bearer {{token}}", vars: vars, now: now), "Bearer abc")
         XCTAssertEqual(TemplateEngine.render("{{missing}}", vars: vars, now: now), "")
@@ -47,7 +48,7 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(TemplateEngine.render("email={{urlencode:email}}", vars: vars, now: now), "email=a%20b%40c.com")
         XCTAssertEqual(TemplateEngine.render("{{json:msg}}", vars: vars, now: now), "带\\\"引号\\\"\\n换行")
         XCTAssertEqual(TemplateEngine.render("{{base64:token}}", vars: vars, now: now), "YWJj")
-        XCTAssertEqual(TemplateEngine.render("{{timestamp}}", vars: vars, now: now), "1700000000")
+        XCTAssertEqual(TemplateEngine.render("{{timestamp}}", vars: vars, now: now), "1700049600")
         XCTAssertEqual(TemplateEngine.render("{{date}}", vars: vars, now: now), "2023-11-15")
         XCTAssertEqual(TemplateEngine.render("{\"a\":\"{{token}}\",\"b\":\"{{missing|/}}\"}", vars: vars, now: now), "{\"a\":\"abc\",\"b\":\"/\"}")
     }

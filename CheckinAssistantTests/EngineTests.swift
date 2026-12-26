@@ -192,7 +192,7 @@ final class EngineTests: XCTestCase {
             Variable(key: "passwd", value: "p@ss word", note: "")
         ]
         p.credential = CredentialState(variableName: "cookie", required: false)
-        let loginRules = StepRules(success: [Condition(path: "$status", op: .equals, value: "200")], successTemplate: "登录成功，已自动捕获 Cookie")
+        let loginRules = StepRules(success: [Condition(path: "$status", op: .equals, value: "200")], successTemplate: "登录成功，已自动捕获 Cookie", headline: false)
         let login = ActionStep(kind: .http, name: "登录获取 Cookie", method: "POST", url: "{{loginURL}}",
                                headers: [KeyValue(key: "Content-Type", value: "application/x-www-form-urlencoded")],
                                body: "email={{urlencode:email}}&passwd={{urlencode:passwd}}&rhhs=",

@@ -51,7 +51,7 @@ enum TemplateEngine {
         }
         switch filter {
         case "urlencode":
-            return value.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? value
+            return value.addingPercentEncoding(withAllowedCharacters: urlEncodeAllowed) ?? value
         case "json":
             return jsonEscape(value)
         case "base64":
@@ -81,6 +81,13 @@ enum TemplateEngine {
             return nil
         }
     }
+
+    /// RFC 3986 非保留字符：字母、数字与 -._~（点号不编码）
+    private static let urlEncodeAllowed: CharacterSet = {
+        var set = CharacterSet.alphanumerics
+        set.insert(charactersIn: "-._~")
+        return set
+    }()
 
     static func jsonEscape(_ s: String) -> String {
         var out = ""
