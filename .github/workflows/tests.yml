@@ -1,0 +1,43 @@
+name: Unit Tests
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'CheckinAssistant/**'
+      - 'CheckinAssistantTests/**'
+      - 'project.yml'
+      - '.github/workflows/tests.yml'
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Run unit tests (simulator)
+        run: |
+          set -o pipefail
+          xcodebuild -project CheckinAssistant.xcodeproj \
+            -scheme CheckinAssistant \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,name=iPhone 16" \
+            -derivedDataPath build_tests \
+            CODE_SIGNING_ALLOWED=NO \
+            test 2>&1 | tee test.log
+
+      - name: Upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-log
+          path: test.log

@@ -6,13 +6,15 @@ on:
     branches: [ main ]
     paths:
       - 'CheckinAssistant/**'
-      - 'CheckinAssistantTests/**'
       - 'project.yml'
       - '.github/workflows/ios.yml'
 
 jobs:
   build:
-    runs-on: macos-26-intel
+    # 用 Apple Silicon 的 macos-15，排队和编译都比 macos-26-intel 快；
+    # 这里只打真机 Release 包，不跑模拟器单测（单测在 tests.yml 里手动 / PR 触发）
+    runs-on: macos-15
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -43,34 +45,6 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             build 2>&1 | tee build_app.log
 
-      - name: Compile tests (simulator)
-        run: |
-          set -o pipefail
-          xcodebuild -project CheckinAssistant.xcodeproj \
-            -scheme CheckinAssistant \
-            -configuration Debug \
-            -sdk iphonesimulator \
-            -derivedDataPath build_tests \
-            CODE_SIGNING_ALLOWED=NO \
-            build-for-testing 2>&1 | tee build_tests.log
-
-      - name: Run unit tests (if simulator available)
-        run: |
-          set -o pipefail
-          DEVICE_ID=$(xcrun simctl list devices available | grep -E "iPhone" | head -1 | grep -oE "[0-9A-F-]{36}" || true)
-          echo "DEVICE_ID=$DEVICE_ID"
-          if [ -z "$DEVICE_ID" ]; then
-            echo "No iPhone simulator available on this runner; skip running tests"
-            exit 0
-          fi
-          xcodebuild -project CheckinAssistant.xcodeproj \
-            -scheme CheckinAssistant \
-            -configuration Debug \
-            -destination "platform=iOS Simulator,id=$DEVICE_ID" \
-            -derivedDataPath build_tests \
-            CODE_SIGNING_ALLOWED=NO \
-            test 2>&1 | tee test.log
-
       - name: Pack unsigned IPA
         run: |
           APP=build/Build/Products/Release-iphoneos/CheckinAssistant.app
@@ -89,12 +63,9 @@ jobs:
           path: 签到小助手-1.1.0-unsigned.ipa
           if-no-files-found: error
 
-      - name: Upload build logs
+      - name: Upload build log
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: build-logs
-          path: |
-            build_app.log
-            build_tests.log
-            test.log
+          name: build-log
+          path: build_app.log
