@@ -18,16 +18,34 @@ enum CurlParser {
         if lower.hasPrefix("curl ") || lower.hasPrefix("curl.exe ") || lower.hasPrefix("$ curl ") || lower.hasPrefix("$curl ") {
             return parseCurl(stripCurlPrefix(trimmed))
         }
+        // 圈X 记录详情复制出来的整段文字（带「请求头 / 请求体 / 响应头」等标签）优先按标签解析
+        if hasCaptureLabels(trimmed), let mined = mine(trimmed) {
+            return mined
+        }
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
-            let firstLine = trimmed.components(separatedBy: .newlines).first ?? trimmed
-            let url = firstLine.trimmingCharacters(in: .whitespaces)
-            guard !url.contains(" ") else { return nil }
-            return CapturedRequest(method: "GET", url: url, headers: [], body: "", insecure: false)
+            let lines = trimmed.components(separatedBy: .newlines)
+            let firstLine = (lines.first ?? trimmed).trimmingCharacters(in: .whitespaces)
+            if !firstLine.contains(" "), lines.count == 1 {
+                return CapturedRequest(method: "GET", url: firstLine, headers: [], body: "", insecure: false)
+            }
+            // 网址开头的多行文本：可能下面还跟着请求头 / 请求体
+            if let mined = mine(trimmed) { return mined }
+            if !firstLine.contains(" ") {
+                return CapturedRequest(method: "GET", url: firstLine, headers: [], body: "", insecure: false)
+            }
+            return nil
         }
         if looksLikeRawHTTP(trimmed) {
             return parseRaw(trimmed)
         }
-        return nil
+        // 兜底：整段抓包记录 / 任意文本里自动挑出网址、请求头、请求体
+        return mine(trimmed)
+    }
+
+    private static func hasCaptureLabels(_ text: String) -> Bool {
+        let low = text.lowercased()
+        let labels = ["请求头", "请求体", "响应头", "响应体", "原始请求地址", "request headers", "request body", "response headers", "response body"]
+        return labels.contains { low.contains($0) }
     }
 
     // MARK: - 预处理
@@ -70,6 +88,7 @@ enum CurlParser {
         let target = comps[1]
         var headers: [KeyValue] = []
         for line in lines.dropFirst() {
+            if line.contains("://") { continue }
             if let h = parseHeaderLine(line) { headers.append(h) }
         }
         let host = headers.first(where: { $0.key.lowercased() == "host" })?.value ?? ""
@@ -525,6 +544,243 @@ enum CurlImporter {
                                 credentialVariable: credVar, suggestedName: title, displayURL: display)
     }
 
+    // MARK: - 通用文本挖掘（整段抓包记录、圈X详情复制的文字等）
+
+    private static let urlPattern = #"https?://[^\s'"<>`\\\)\]\}，,。；;、）】》]+"#
+
+    /// 从任意文本中识别出一条 HTTP 请求：不要求 curl 格式
+    static func mine(_ raw: String) -> CapturedRequest? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        text = text.replacingOccurrences(of: "\\/", with: "/")
+            .replacingOccurrences(of: "\\u0026", with: "&")
+            .replacingOccurrences(of: "\\u003d", with: "=")
+            .replacingOccurrences(of: "\\r\\n", with: "\n")
+            .replacingOccurrences(of: "\\n", with: "\n")
+        text = text.unescapingUnicodeSequences
+
+        let bodySec = labeledSection(text, labels: ["请求体", "request body", "post data", "请求数据", "请求参数"],
+                                     stops: ["响应头", "响应体", "response headers", "response body", "返回结果", "响应内容", "返回数据"])
+        let headerSec = labeledSection(text, labels: ["请求头", "request headers", "request header"],
+                                       stops: ["请求体", "request body", "响应头", "响应体", "response headers", "response body"])
+        let urlSec = labeledSection(text, labels: ["原始请求地址", "请求地址", "请求链接", "请求 URL", "请求URL", "request url", "request uri"],
+                                    stops: ["请求头", "请求体", "request headers", "request body", "响应头", "响应体", "response headers", "response body", "请求方法", "method"])
+        let responseStart = earliestIndex(in: text, of: ["响应头", "响应体", "response headers", "response body", "返回结果", "响应内容", "返回数据"])
+        let scope = responseStart.map { String(text[..<$0]) } ?? text
+
+        // 1. URL
+        var url: String? = nil
+        if let us = urlSec?.content { url = pickURL(in: us) }
+        if url == nil { url = pickURL(in: scope) }
+        if url == nil { url = pickURL(in: text) }
+        guard let finalURL = url, !finalURL.isEmpty else { return nil }
+
+        // 2. 方法
+        var method = regexGroup(#"(?im)^\s*(?:method|请求方法|请求方式|方法)\s*[:：]\s*([A-Za-z]+)"#, in: text)?.uppercased()
+        if method == nil {
+            method = regexGroup(#"\b(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\b\s+(?:https?://|/)"#, in: scope)?.uppercased()
+        }
+
+        // 3. 请求头
+        var headers: [KeyValue] = []
+        var seen = Set<String>()
+        func addHeader(_ h: KeyValue) {
+            let key = h.key.trimmingCharacters(in: .whitespaces)
+            let low = key.lowercased()
+            guard isValidHeaderName(key), !low.isEmpty, !seen.contains(low) else { return }
+            seen.insert(low)
+            headers.append(KeyValue(key: key, value: h.value))
+        }
+        if let hs = headerSec?.content {
+            for line in hs.components(separatedBy: .newlines) {
+                if let h = parseHeaderLine(line), !isIgnoredHeader(h.key) {
+                    addHeader(h)
+                }
+            }
+        } else {
+            for rawLine in scope.components(separatedBy: .newlines) {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                if line.hasPrefix("{") || line.hasPrefix("[") || line.hasPrefix("<") { break }
+                if line.contains("://") { continue }
+                if let h = parseHeaderLine(line), !isIgnoredHeader(h.key), !isLikelyResponseHeader(h.key) {
+                    addHeader(h)
+                }
+            }
+        }
+
+        // 4. 请求体
+        var body = ""
+        if let bs = bodySec?.content {
+            let t = bs.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty, !["无", "none", "null", "(空)", "（空）", "-", "—"].contains(t.lowercased()) {
+                body = t
+            }
+        } else {
+            body = extractBody(from: scope)
+        }
+
+        let finalMethod = method ?? (body.isEmpty ? "GET" : "POST")
+        let cleaned = headers.filter { !isIgnoredHeader($0.key) }
+        return CapturedRequest(method: finalMethod, url: finalURL, headers: cleaned, body: body, insecure: false)
+    }
+
+    private static func labeledSection(_ text: String, labels: [String], stops: [String]) -> (range: Range<String.Index>, content: String)? {
+        var found: Range<String.Index>? = nil
+        var labelLen = 0
+        for l in labels {
+            if let r = text.range(of: l, options: [.caseInsensitive]) {
+                if found == nil || r.lowerBound < found!.lowerBound {
+                    found = r
+                    labelLen = l.count
+                }
+            }
+        }
+        guard let fr = found else { return nil }
+        let start = text.index(fr.lowerBound, offsetBy: labelLen)
+        var end = text.endIndex
+        for s in stops {
+            if let sr = text.range(of: s, options: [.caseInsensitive], range: start..<text.endIndex), sr.lowerBound < end {
+                end = sr.lowerBound
+            }
+        }
+        let raw = String(text[start..<end])
+        let content = raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n:："))
+        return (start..<end, content)
+    }
+
+    private static func earliestIndex(in text: String, of labels: [String]) -> String.Index? {
+        var best: String.Index? = nil
+        for l in labels {
+            if let r = text.range(of: l, options: [.caseInsensitive]) {
+                if best == nil || r.lowerBound < best! { best = r.lowerBound }
+            }
+        }
+        return best
+    }
+
+    private static func regexGroup(_ pattern: String, in text: String, group: Int = 1) -> String? {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
+        let ns = text as NSString
+        guard let m = re.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)), group < m.numberOfRanges else { return nil }
+        let r = m.range(at: group)
+        guard r.location != NSNotFound else { return nil }
+        return ns.substring(with: r)
+    }
+
+    private static func regexGroups(_ pattern: String, in text: String, group: Int = 1) -> [String] {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: []) else { return [] }
+        let ns = text as NSString
+        return re.matches(in: text, range: NSRange(location: 0, length: ns.length)).compactMap { m in
+            guard group < m.numberOfRanges else { return nil }
+            let r = m.range(at: group)
+            guard r.location != NSNotFound else { return nil }
+            return ns.substring(with: r)
+        }
+    }
+
+    private static func pickURL(in text: String) -> String? {
+        let candidates = regexGroups(urlPattern, in: text).map(cleanURL).filter { !$0.isEmpty }
+        guard !candidates.isEmpty else { return nil }
+        let lines = text.components(separatedBy: .newlines)
+        func isHeaderValue(_ url: String) -> Bool {
+            for line in lines where line.contains(url) {
+                let low = line.trimmingCharacters(in: .whitespaces).lowercased()
+                if low.hasPrefix("referer") || low.hasPrefix("referrer") || low.hasPrefix("origin") || low.hasPrefix("host") || low.hasPrefix("location") {
+                    return true
+                }
+            }
+            return false
+        }
+        let filtered = candidates.filter { !isHeaderValue($0) && !isAssetURL($0) }
+        return filtered.first ?? candidates.first
+    }
+
+    private static func cleanURL(_ s: String) -> String {
+        var u = s
+        let trim = CharacterSet(charactersIn: ".,;:!?)]}>'\"`）】》")
+        while let last = u.last, String(last).rangeOfCharacter(from: trim) != nil {
+            u.removeLast()
+        }
+        return u
+    }
+
+    private static func isAssetURL(_ url: String) -> Bool {
+        let low = url.lowercased()
+        let path = low.split(separator: "?").first.map(String.init) ?? low
+        for ext in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".css", ".js", ".woff", ".woff2", ".ttf", ".map", ".mp4", ".mp3"] where path.hasSuffix(ext) {
+            return true
+        }
+        return false
+    }
+
+    private static func isValidHeaderName(_ s: String) -> Bool {
+        guard let first = s.first, first.isASCII, first.isLetter else { return false }
+        return s.allSatisfy { c in c.isASCII && (c.isLetter || c.isNumber || c == "-" || c == "_") }
+    }
+
+    private static func isLikelyResponseHeader(_ name: String) -> Bool {
+        let k = name.lowercased()
+        let names: Set<String> = [
+            "server", "set-cookie", "vary", "x-request-id", "cf-ray", "via", "age", "expires",
+            "etag", "last-modified", "content-encoding", "strict-transport-security", "alt-svc",
+            "access-control-allow-origin", "access-control-allow-methods", "access-control-allow-headers",
+            "access-control-allow-credentials", "access-control-expose-headers", "x-frame-options",
+            "x-content-type-options", "referrer-policy", "x-xss-protection", "nel", "report-to",
+            "permissions-policy", "timing-allow-origin", "x-response-time", "date", "status",
+            "cache-control", "pragma", "content-disposition", "x-cache", "x-served-by", "x-timer",
+            "content-range", "accept-ranges", "x-powered-by", "x-aspnet-version", "x-aspnetmvc-version"
+        ]
+        return names.contains(k)
+    }
+
+    private static func extractBody(from scope: String) -> String {
+        let lines = scope.components(separatedBy: .newlines)
+        // 1) 空行之后的部分（原始 HTTP 报文风格）
+        if let blank = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces).isEmpty }) {
+            let rest = lines[(blank + 1)...].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rest.isEmpty, rest.hasPrefix("{") || rest.hasPrefix("[") || rest.contains("=") {
+                return rest
+            }
+        }
+        // 2) 文本里的 JSON 对象 / 数组
+        if let json = extractJSONObject(from: scope), json.count >= 2 {
+            return json
+        }
+        // 3) 表单
+        let form = regexGroup(#"(?m)^[A-Za-z0-9_%.\-\[\]]+=[^\s&]*(?:&[A-Za-z0-9_%.\-\[\]]+=[^\s&]*)+$"#, in: scope)
+        return form?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private static func extractJSONObject(from text: String) -> String? {
+        let chars = Array(text)
+        guard let start = chars.firstIndex(where: { $0 == "{" || $0 == "[" }) else { return nil }
+        let open = chars[start]
+        let close: Character = open == "{" ? "}" : "]"
+        var depth = 0
+        var inString = false
+        var escape = false
+        var end: Int? = nil
+        var i = start
+        while i < chars.count {
+            let c = chars[i]
+            if inString {
+                if escape { escape = false }
+                else if c == "\\" { escape = true }
+                else if c == "\"" { inString = false }
+            } else if c == "\"" {
+                inString = true
+            } else if c == open {
+                depth += 1
+            } else if c == close {
+                depth -= 1
+                if depth == 0 { end = i; break }
+            }
+            i += 1
+        }
+        guard let e = end, e > start else { return nil }
+        return String(chars[start...e])
+    }
+
     // MARK: - 变量识别
 
     private static let tokenComponents: Set<String> = [
@@ -646,6 +902,23 @@ enum CurlImporter {
     }
 
     // MARK: - 文案
+
+    /// 提取 URL 的主机名（用于匹配已有项目）
+    static func host(of urlString: String) -> String {
+        let s = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let scheme = s.range(of: "://") else { return "" }
+        var rest = String(s[scheme.upperBound...])
+        if let cut = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) {
+            rest = String(rest[..<cut])
+        }
+        if let at = rest.lastIndex(of: "@") {
+            rest = String(rest[rest.index(after: at)...])
+        }
+        if let colon = rest.firstIndex(of: ":") {
+            rest = String(rest[..<colon])
+        }
+        return rest.lowercased()
+    }
 
     static func displayURL(_ urlString: String) -> String {
         var s = urlString

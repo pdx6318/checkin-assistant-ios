@@ -359,4 +359,117 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertTrue(CurlImporter.isTokenName("accessToken"))
         XCTAssertTrue(CurlImporter.isTokenName("X-Session-Id"))
     }
+
+    // MARK: - 圈X 抓包记录整段复制 / 剪贴板识别
+
+    func testMiningQuantumultXRecordText() {
+        let dump = """
+        POST https://api.demo.test/wx/checkin
+        原始请求地址
+        https://api.demo.test/wx/checkin?from=mp&inviteCode=AB12
+        请求头
+        Host: api.demo.test
+        Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.sig
+        Content-Type: application/json
+        Accept-Encoding: br;q=1.0,gzip;q=0.9
+        X-Client-Ver: 3.2.1
+        请求体
+        {"taskId":"t1","token":"body-token-123","remark":"每天"}
+        响应头
+        HTTP/1.1 200 OK
+        Date: Wed, 06 Apr 2022 06:27:02 GMT
+        Server: nginx
+        Content-Type: application/json
+        Set-Cookie: sid=response-cookie
+        响应体
+        {"code":0,"msg":"签到成功","data":{"url":"https://cdn.demo.test/a.png","token":"response-token"}}
+        """
+        let req = CurlParser.parse(dump)
+        XCTAssertNotNil(req)
+        XCTAssertEqual(req?.method, "POST")
+        XCTAssertEqual(req?.url, "https://api.demo.test/wx/checkin?from=mp&inviteCode=AB12")
+        XCTAssertEqual(req?.headers.first(where: { $0.key == "Authorization" })?.value, "Bearer eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.sig")
+        XCTAssertNotNil(req?.headers.first(where: { $0.key == "X-Client-Ver" }))
+        XCTAssertNil(req?.headers.first(where: { $0.key.lowercased() == "host" }))
+        XCTAssertNil(req?.headers.first(where: { $0.key.lowercased() == "accept-encoding" }))
+        XCTAssertNil(req?.headers.first(where: { $0.key.lowercased() == "server" }))
+        XCTAssertNil(req?.headers.first(where: { $0.key.lowercased() == "set-cookie" }))
+        XCTAssertNil(req?.headers.first(where: { $0.key.lowercased() == "date" }))
+        XCTAssertEqual(req?.body, "{\"taskId\":\"t1\",\"token\":\"body-token-123\",\"remark\":\"每天\"}")
+
+        // 变量识别：只认请求部分的凭证，响应体 / 响应头里的不能混进来
+        let result = CurlImporter.analyze(dump)
+        XCTAssertNotNil(result)
+        XCTAssertEqual(result?.credentialVariable, "authorization")
+        let keys = result?.variables.map { $0.key } ?? []
+        XCTAssertTrue(keys.contains("authorization"))
+        XCTAssertTrue(keys.contains("token"))
+        XCTAssertTrue(result?.step.url.hasPrefix("https://api.demo.test/wx/checkin?from=mp") ?? false)
+        XCTAssertEqual(result?.step.headers.first(where: { $0.key == "Authorization" })?.value, "{{authorization}}")
+        XCTAssertFalse(result?.variables.contains(where: { $0.value == "response-token" || $0.value == "response-cookie" }) ?? true)
+        XCTAssertEqual(CurlImporter.host(of: result?.step.url ?? ""), "api.demo.test")
+        XCTAssertEqual(result?.project.name, "demo.test 签到")
+    }
+
+    func testMiningUrlFirstRecordAndLooseText() {
+        // 圈X 记录详情：第一行是网址，下面跟着请求头 / 请求体
+        let dump = """
+        https://api.demo.test/user/info?token=pre
+        请求头
+        token: abc.def.ghi
+        请求体
+        无
+        响应头
+        HTTP/1.1 200 OK
+        响应体
+        {"code":0,"msg":"ok"}
+        """
+        let req = CurlParser.parse(dump)
+        XCTAssertEqual(req?.method, "GET")
+        XCTAssertEqual(req?.url, "https://api.demo.test/user/info?token=pre")
+        XCTAssertEqual(req?.body, "")
+        XCTAssertEqual(req?.headers.first(where: { $0.key == "token" })?.value, "abc.def.ghi")
+        XCTAssertNil(req?.headers.first(where: { $0.key.lowercased() == "content-type" }))
+
+        // 任意聊天文字里夹着一条网址也能认出来
+        let chat = """
+        在微信里点了签到，帮忙看看：
+        页面 https://h5.demo.test/checkin?token=abc123&from=wx 已打开
+        """
+        let loose = CurlParser.parse(chat)
+        XCTAssertEqual(loose?.method, "GET")
+        XCTAssertEqual(loose?.url, "https://h5.demo.test/checkin?token=abc123&from=wx")
+        XCTAssertEqual(CurlImporter.analyze(chat)?.credentialVariable, "token")
+
+        // 没有网址的普通文字仍然不识别
+        XCTAssertNil(CurlParser.parse("今天天气不错\n明天也是"))
+        XCTAssertEqual(CurlImporter.host(of: "https://user:pass@Api.Demo.test:8443/a/b?x=1"), "api.demo.test")
+    }
+
+    func testMergeCapturedUpdatesCredential() {
+        var project = CheckinProject()
+        project.name = "测试"
+        project.steps = [ActionStep(kind: .http, name: "签到", method: "POST", url: "https://api.demo.test/checkin")]
+        project.variables = [
+            Variable(key: "authorization", value: "Bearer old", note: "请求头"),
+            Variable(key: "keep", value: "v")
+        ]
+        project.credential = CredentialState(variableName: "authorization", required: true, capturedAt: nil, expiresAt: nil, expiredFlag: true, lastReason: "登录已过期")
+        let now = Date(timeIntervalSince1970: 100)
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjE3MDAwMDAwMDB9.sig"
+        project.mergeCaptured([
+            Variable(key: "authorization", value: "Bearer " + jwt, note: "请求头"),
+            Variable(key: "newkey", value: "n")
+        ], credentialKey: "authorization", now: now)
+        XCTAssertEqual(project.variables.first(where: { $0.key == "authorization" })?.value, "Bearer " + jwt)
+        XCTAssertEqual(project.variables.first(where: { $0.key == "keep" })?.value, "v")
+        XCTAssertEqual(project.variables.first(where: { $0.key == "newkey" })?.value, "n")
+        XCTAssertEqual(project.variables.count, 3)
+        XCTAssertFalse(project.credential.expiredFlag)
+        XCTAssertEqual(project.credential.lastReason, "")
+        XCTAssertEqual(project.credential.required, true)
+        XCTAssertEqual(project.credential.capturedAt, now)
+        XCTAssertEqual(project.credential.expiresAt, Date(timeIntervalSince1970: 1_700_000_000))
+        XCTAssertEqual(project.steps.count, 1)
+    }
 }

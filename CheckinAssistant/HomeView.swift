@@ -2,9 +2,11 @@ import SwiftUI
 
 struct HomeView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.scenePhase) private var scenePhase
     @State private var path: [UUID] = []
     @State private var showTemplates = false
     @State private var showImport = false
+    @State private var importPrefill: String = ""
     @State private var showSettings = false
     @State private var autoRunID: UUID? = nil
     @State private var pendingDelete: CheckinProject? = nil
@@ -15,6 +17,15 @@ struct HomeView: View {
                 Theme.page.ignoresSafeArea()
                 ScrollView {
                     VStack(spacing: 14) {
+                        if let cand = store.clipboardCandidate {
+                            ClipboardBanner(
+                                candidate: cand,
+                                onPrimary: { handleClipboardPrimary() },
+                                onNewProject: { generateFromClipboard(cand) },
+                                onEdit: { editFromClipboard(cand) },
+                                onDismiss: { store.dismissClipboardCandidate() }
+                            )
+                        }
                         SummaryCard(stats: store.todayStats(), dateText: DisplayFormat.today(Date()) + " · " + relativeNow())
                         if store.projects.isEmpty {
                             EmptyStateCard(onImport: { showImport = true }, onTemplates: { showTemplates = true }, onBlank: createBlank)
@@ -69,7 +80,7 @@ struct HomeView: View {
                     }
                     Menu {
                         Button { showImport = true } label: {
-                            Label("粘贴 cURL 一键导入（推荐）", systemImage: "wand.and.stars")
+                            Label("粘贴抓包 / cURL 一键导入（推荐）", systemImage: "wand.and.stars")
                         }
                         Button { showTemplates = true } label: {
                             Label("从模板添加", systemImage: "square.grid.2x2")
@@ -102,8 +113,8 @@ struct HomeView: View {
                     }
                 })
             }
-            .sheet(isPresented: $showImport) {
-                ImportCurlView(onImportProject: { project, shouldRun in
+            .sheet(isPresented: $showImport, onDismiss: { importPrefill = "" }) {
+                ImportCurlView(initialText: importPrefill, onImportProject: { project, shouldRun in
                     handleImportedProject(project, shouldRun: shouldRun)
                 })
             }
@@ -128,6 +139,16 @@ struct HomeView: View {
             }
             .onAppear {
                 store.handleLaunch()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                    store.checkClipboardIfNeeded()
+                }
+            }
+            .onChange(of: scenePhase) { phase in
+                if phase == .active {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                        store.checkClipboardIfNeeded()
+                    }
+                }
             }
             .onReceive(NotificationCenter.default.publisher(for: .checkinOpenProject)) { note in
                 guard let str = note.object as? String, let id = UUID(uuidString: str), store.project(id: id) != nil else { return }
@@ -144,6 +165,40 @@ struct HomeView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
             path.append(project.id)
         }
+    }
+
+    // MARK: - 剪贴板发现请求
+
+    private func handleClipboardPrimary() {
+        guard let c = store.clipboardCandidate else { return }
+        if c.matchedProjectID != nil {
+            updateFromClipboard(c)
+        } else {
+            generateFromClipboard(c)
+        }
+    }
+
+    private func updateFromClipboard(_ c: ClipboardCandidate) {
+        guard let pid = c.matchedProjectID else { return }
+        store.dismissClipboardCandidate()
+        store.mergeCaptured(c.variables, credentialKey: c.credentialVariable, into: pid)
+        if path.last != pid { path.append(pid) }
+        Task { await store.run(projectID: pid) }
+    }
+
+    private func generateFromClipboard(_ c: ClipboardCandidate) {
+        store.dismissClipboardCandidate()
+        var p = c.result.project
+        if p.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            p.name = "抓包导入项目"
+        }
+        handleImportedProject(p, shouldRun: true)
+    }
+
+    private func editFromClipboard(_ c: ClipboardCandidate) {
+        store.dismissClipboardCandidate()
+        importPrefill = c.text
+        showImport = true
     }
 
     private func handleImportedProject(_ project: CheckinProject, shouldRun: Bool) {
@@ -391,12 +446,12 @@ struct EmptyStateCard: View {
             }
             Text("还没有签到项目")
                 .font(.title3.bold())
-            Text("微信小程序里点签到抓不到网址？用圈X 复制那条请求的 cURL，粘贴到这里，自动识别网址、请求头和 Token。也可以从模板创建，或直接粘贴圈X脚本。")
+            Text("微信小程序里的签到抓不到网址？在圈X 里点开那条抓包记录，把里面的内容复制出来，回到这里就会自动弹出提示，一键生成项目。也可以从模板创建，或直接粘贴圈X脚本。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             Button(action: onImport) {
-                Label("粘贴 cURL 一键导入", systemImage: "wand.and.stars")
+                Label("粘贴抓包一键导入", systemImage: "wand.and.stars")
                     .font(.headline)
                     .padding(.horizontal, 22)
                     .padding(.vertical, 12)
@@ -417,5 +472,107 @@ struct EmptyStateCard: View {
         .padding(22)
         .frame(maxWidth: .infinity)
         .cardStyle()
+    }
+}
+
+// MARK: - 剪贴板发现请求提示条
+
+struct ClipboardBanner: View {
+    let candidate: ClipboardCandidate
+    let onPrimary: () -> Void
+    let onNewProject: () -> Void
+    let onEdit: () -> Void
+    let onDismiss: () -> Void
+
+    private var matched: Bool { candidate.matchedProjectID != nil }
+
+    private var titleText: String {
+        if matched {
+            return "剪贴板里有新请求，可更新「\(candidate.matchedProjectName ?? candidate.projectName)」的凭证"
+        }
+        return "剪贴板里发现签到请求"
+    }
+
+    private var varsText: String {
+        if candidate.variables.isEmpty {
+            return "未识别到 Cookie / Token 字段，将按普通请求生成"
+        }
+        let keys = candidate.variables.prefix(3).map { "{{\($0.key)}}" }.joined(separator: " ")
+        return "识别到 \(candidate.variables.count) 个变量：\(keys)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "clipboard.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.accent)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(titleText)
+                        .font(.subheadline.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 6) {
+                        Text(candidate.method)
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Theme.accent)
+                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        Text(candidate.displayURL)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Text(varsText)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                        .padding(5)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("忽略")
+            }
+            HStack(spacing: 8) {
+                if matched {
+                    bannerButton("更新凭证并运行", filled: true, action: onPrimary)
+                    bannerButton("新建项目", filled: false, action: onNewProject)
+                } else {
+                    bannerButton("一键生成并运行", filled: true, action: onPrimary)
+                }
+                bannerButton("查看/编辑", filled: false, action: onEdit)
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.accent.opacity(0.08))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Theme.accent.opacity(0.28), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private func bannerButton(_ title: String, filled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(filled ? Color.white : Theme.accent)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(filled ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(Theme.accent.opacity(0.12)))
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 }

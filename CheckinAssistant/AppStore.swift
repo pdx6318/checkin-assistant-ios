@@ -207,6 +207,51 @@ final class AppStore: ObservableObject {
         BackgroundScheduler.shared.scheduleNextRefresh(projects: projects)
     }
 
+    // MARK: - 剪贴板抓包识别
+
+    @Published var clipboardCandidate: ClipboardCandidate? = nil
+
+    /// 启动 / 切回前台时检查剪贴板：每次复制只读一次，识别出请求就在首页弹出提示条
+    func checkClipboardIfNeeded() {
+        let pb = UIPasteboard.general
+        guard pb.hasStrings else { return }
+        let count = pb.changeCount
+        let key = "clipboard.lastHandledChangeCount"
+        if UserDefaults.standard.object(forKey: key) != nil, UserDefaults.standard.integer(forKey: key) == count { return }
+        UserDefaults.standard.set(count, forKey: key)
+        guard let s = pb.string, !s.isEmpty, let result = CurlImporter.analyze(s) else { return }
+        let host = CurlImporter.host(of: result.step.url)
+        var match: CheckinProject? = nil
+        if !host.isEmpty {
+            match = projects.first { p in
+                p.steps.contains { CurlImporter.host(of: $0.url) == host }
+            }
+        }
+        clipboardCandidate = ClipboardCandidate(
+            text: s,
+            method: result.step.method,
+            displayURL: result.displayURL,
+            projectName: result.suggestedName,
+            variables: result.variables,
+            credentialVariable: result.credentialVariable,
+            matchedProjectID: match?.id,
+            matchedProjectName: match?.name,
+            result: result
+        )
+    }
+
+    func dismissClipboardCandidate() {
+        clipboardCandidate = nil
+    }
+
+    /// 用新抓包更新已有项目的变量与凭证
+    func mergeCaptured(_ vars: [Variable], credentialKey: String, into projectID: UUID) {
+        guard var p = project(id: projectID) else { return }
+        p.mergeCaptured(vars, credentialKey: credentialKey)
+        update(p)
+        saveNow()
+    }
+
     // MARK: - 运行
 
     func run(projectID: UUID, trigger: String = "manual") async {

@@ -10,6 +10,7 @@ struct ProjectDetailView: View {
     @State private var showEmojiPicker = false
     @State private var showAddStep = false
     @State private var showImportStep = false
+    @State private var showUpdateCred = false
     @State private var showShare = false
     @State private var didAutoRun = false
     @State private var editingStep: StepEditTarget? = nil
@@ -128,12 +129,17 @@ struct ProjectDetailView: View {
             ShareSheetView(text: ProjectTransfer.exportJSON([p]))
         }
         .confirmationDialog("添加步骤", isPresented: $showAddStep, titleVisibility: .visible) {
-            Button("粘贴 cURL 导入（抓包得到的请求）") { showImportStep = true }
+            Button("粘贴圈X抓包记录 / cURL 导入") { showImportStep = true }
             Button("HTTP 请求") { addStep(kind: .http) }
             Button("循环任务（遍历上一个响应的数组）") { addStep(kind: .forEach) }
             Button("取消", role: .cancel) {}
         } message: {
             Text("选择要添加的步骤类型")
+        }
+        .sheet(isPresented: $showUpdateCred) {
+            ImportCurlView(onUpdateCredential: { variables, credKey, shouldRun in
+                updateCredentialFromCapture(variables, credKey: credKey, shouldRun: shouldRun)
+            })
         }
         .sheet(isPresented: $showImportStep) {
             ImportCurlView(onImportStep: { step, variables, shouldRun in
@@ -306,6 +312,18 @@ struct ProjectDetailView: View {
                             .foregroundStyle(p.credential.expiredFlag ? Theme.danger : .secondary)
                     }
                 }
+                Button {
+                    showUpdateCred = true
+                } label: {
+                    Label("凭证过期了？粘贴新抓包一键更新", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Theme.accent)
+                .background(Theme.accent.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 if p.webCapture.enabled {
                     Button {
                         showWebCapture = true
@@ -580,6 +598,30 @@ struct ProjectDetailView: View {
         store.update(p)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
             editingStep = StepEditTarget(step: step, isChild: false)
+        }
+    }
+
+    private func updateCredentialFromCapture(_ variables: [Variable], credKey: String, shouldRun: Bool) {
+        guard var p = store.project(id: projectID) else { return }
+        let before = p.variables.first(where: { $0.key == (credKey.isEmpty ? p.credential.variableName : credKey) })?.value
+        p.mergeCaptured(variables, credentialKey: credKey)
+        store.update(p)
+        store.saveNow()
+        let changed = variables.contains(where: { v in
+            let old = before ?? ""
+            return v.key == (credKey.isEmpty ? p.credential.variableName : credKey) && v.value != old && !v.value.isEmpty
+        })
+        if variables.isEmpty {
+            store.showToast("没识别到 Cookie / Token，请复制完整的请求头再试")
+        } else if changed || before == nil {
+            store.showToast("凭证已更新（\(variables.count) 个变量）")
+        } else {
+            store.showToast("已保存 \(variables.count) 个变量，凭证值没有变化")
+        }
+        if shouldRun {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+                runNow()
+            }
         }
     }
 
